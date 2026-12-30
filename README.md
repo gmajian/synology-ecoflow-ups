@@ -1,48 +1,113 @@
-# Synology EcoFlow UPS
+# EcoFlow RIVER 3 Plus UPS for Synology NAS
 
-[中文安装说明](README.zh-CN.md) · [Field observations](docs/observations.csv) · [MIT](LICENSE)
+[简体中文](README.zh-CN.md) · [Install](#which-nas-needs-the-script) · [Standby test](docs/operations.md#standby-test) · [Troubleshooting](docs/operations.md#troubleshooting) · [Uninstall](docs/operations.md#uninstall-rc1)
 
-A USB-connected EcoFlow RIVER 3 Plus can keep a Synology NAS powered long after DSM stops Container Manager. This project lets DSM keep reading the UPS during that interval. Two systemd units take turns running a small NUT bundle from RAM with runc. DSM owns the standby timers and recovery decisions.
+I use one RIVER 3 Plus as a UPS for two Synology NAS units. [EcoFlow's manual](https://manuals.ecoflow.com/us/product/river-3-plus?lang=en_US) says it switches to battery power within **10 ms**. My problem was that **the NAS kept running, but DSM had no idea the power was out.**
 
-**0.1.0-rc1 · experimental · independent project.** The pilot on a DS923+ with DSM 7.4.1-90080 Update 2, systemd 219 and NUT 2.8.5 passed a two-NAS outage test. The consolidated installer has offline tests only. Never install over a pilot. No support claim for other models, ARM, other DSM builds or full battery depletion.
+When I plugged the USB cable into my DS923+, DSM didn't recognize the RIVER 3 Plus as a USB UPS. Even with EcoFlow's Power Manager for NAS installed, DSM's built-in UPS support couldn't read its status out of the box.
 
-## Before using root
+In 2025, I [blogged about patching the package](https://www.sandcomp.com/blog/en/2025/06/22/using-ecoflow-river-3-plus-as-a-ups-how-to-configure-synology-nas/). Changing the UPS name and port let DSM read the battery level. Only recently did I realize that after some NAS reboots, monitoring stayed offline until I manually restarted the package.
 
-* Keep a current backup and an independent way to restore power. Pause writes and use a maintenance window. Keep the switch and access point on backup power.
-* The primary needs a fixed private IPv4 address, x86-64 DSM, an executable tmpfs at /run, system partition /dev/md0, Container Manager for staging, local runc, one USB 3746:ffff and a free TCP 3493. Use a trusted LAN. Restrict inbound TCP 3493 to the NAS clients and observer. The DSM-compatible monitor account has a publicly known password. Treat telemetry as unencrypted. Never forward this port to the internet.
-* Review river-nut.sh. It runs as root, copies the local runc and libraries from a pinned image ID, and runs NUT as UID/GID 2039 with a single USB device and host networking. Examine UID/GID collisions. Keep runtimes patched. Updating Container Manager does not update the copy. No third-party binaries are included.
-* The pilot inherited USB permissions. A fresh NAS may fail the metadata probe. See [USB and recovery](docs/operations.md). Do not loosen permissions on the entire bus.
+I didn't want the next power outage to be how I found out monitoring had stopped. So I tried vibe coding my own solution with AI.
 
-## Fresh install
+The primary NAS reads the UPS over USB and shares its status with both DSM clients through Network UPS Tools (NUT). When DSM enters standby and stops Container Manager, a second service takes over from RAM so DSM can detect when power returns.
 
-Use a root shell on the primary. Replace 192.168.1.10 throughout. Stop competing UPS drivers and prevent automatic restarts before starting the new driver. Migrate any existing clients deliberately. Interrupting a monitored endpoint can trigger DSM protection.
+> [!WARNING]
+> **0.1.0-rc1 is for fresh installs on a separate test NAS only.** The pilot ran on a DS923+ with DSM 7.4.1-90080 Update 2. RC1 has passed offline checks only. Installation, standby recovery and removal still need hardware testing. Leave existing pilot and production systems in place. [Known limitations](docs/operations.md#rc1-limitations)
 
-~~~sh
+## Which NAS needs the script?
+
+| Device | What to do | Example address |
+| --- | --- | --- |
+| Primary NAS | Connect the RIVER 3 Plus by USB data cable. Complete all steps here. | `192.168.1.10` |
+| Secondary NAS (optional) | Configure DSM in step 5 only. | `192.168.1.11` |
+
+**Both DSM clients use the primary NAS's fixed LAN address.** If you have one NAS, complete step 5 on that NAS too.
+
+## 1. Prepare the primary NAS
+
+- Use an **x86-64 NAS with Container Manager running**. Connect one RIVER 3 Plus and check [USB permissions](docs/operations.md#usb-permissions). Keep the NAS devices and switch on backup power.
+- Schedule a **maintenance window** with stable utility power and current backups. Plan a migration for existing UPS clients.
+- **Restrict TCP `3493`** to trusted NAS clients and the computer you use for testing. Never forward it to the internet. The monitor password is public. Treat traffic as unencrypted.
+
+Choose **Code → Download ZIP** in this repository. Extract the archive and review [river-nut.sh](river-nut.sh). In File Station, upload just that file to a folder only administrators can write to. This guide uses `/volume1/ups-setup`.
+
+[Connect to the primary over SSH](https://kb.synology.com/en-global/DSM/tutorial/How_to_login_to_DSM_with_root_permission_via_SSH_Telnet) as an administrator. Run one line at a time, substituting your folder and the primary's IP address.
+
+```sh
+sudo -i
+cd /volume1/ups-setup
+ls -l river-nut.sh
+NAS_IP=192.168.1.10
+```
+
+Check that the script is listed. Stay in this terminal for the next steps. **If a command fails, stop and check [Troubleshooting](docs/operations.md#troubleshooting).**
+
+## 2. Check compatibility
+
+```sh
 docker pull instantlinux/nut-upsd:2.8.5-r1
-sh river-nut.sh plan 192.168.1.10
-sh river-nut.sh install 192.168.1.10
+sh river-nut.sh plan "$NAS_IP"
+```
+
+Wait for `PLAN PASS` and a clean exit. This runs an isolated simulation and checks USB permissions. It does not read the actual battery level or install services.
+
+## 3. Install the services
+
+```sh
+sh river-nut.sh install "$NAS_IP"
+```
+
+The installer repeats the checks. Wait for `Staged disabled units` at the end. Both services are now installed and stopped. If installation was interrupted, [inspect the remaining files](docs/operations.md#interrupted-installation) before trying again.
+
+## 4. Start the service and check the UPS
+
+Confirm utility power is on and both the USB device and TCP `3493` are free. If an old driver or container owns either, migrate its clients before stopping it and disabling its automatic restart.
+
+```sh
 sh river-nut.sh start --on-ac
-~~~
+```
 
-Run one line at a time. Stop on any error. Plan creates a temporary stopped container, runs a private dummy UPS and probes USB metadata. Install repeats the checks and stages disabled units. Start opens the real USB device and enables the primary after an online reading. Confirm OL and model on the NAS.
+After `Primary enabled` appears, check the model and power source.
 
-In DSM → Control Panel → Hardware & Power → UPS, select Synology UPS Server as the source on **both** machines. Use the primary LAN IP on both. Example delays are 3 minutes on the secondary and 5 on the primary. Choose delays below measured runtime with ample shutdown margin. Verify two distinct clients.
+```sh
+upsc "ups@$NAS_IP" device.model
+upsc "ups@$NAS_IP" ups.status
+```
 
-~~~sh
+Expect `EF-UPS-RIVER 3 Plus` and a status containing `OL` (utility power), such as `OL CHRG`. If you see `OB` (on battery), a low battery warning or an alarm, stop here and check the power supply.
+
+## 5. Configure UPS support on each NAS
+
+Open **Control Panel → Hardware & Power → UPS** and select **Enable UPS support**. Use the settings below, then click **Apply**. See [Synology's UPS settings](https://kb.synology.com/en-ph/DSM/help/DSM/AdminCenter/system_hardware_ups?version=7).
+
+| Setting | On both the primary and secondary |
+| --- | --- |
+| UPS type | **Synology UPS server**. Choose this on the primary too, since the script already handles USB. |
+| Network UPS server IP | The primary's fixed LAN address, e.g. `192.168.1.10` |
+| Time before Standby Mode | Choose a custom delay that leaves enough battery runtime at your actual load to stop services and unmount volumes. |
+
+Leave DSM's separate **Enable network UPS server** option off. Back in the primary's terminal, check the connection.
+
+```sh
 sh river-nut.sh status
-sh river-nut.sh diagnose
-sh river-nut.sh arm
-~~~
+```
 
-Arm enables the standby dependency for this boot only. Never manually start the standby unit or the shutdown target. [Follow the test procedure](docs/operations.md). After a successful standby and recovery test, verify clients again and run the following while on mains.
+| Check | Expected at this point |
+| --- | --- |
+| `river-primary.service` | `enabled`, `active`, `running` |
+| `river-standby.service` | `disabled`, `inactive` |
+| UPS status | Contains `OL` |
+| Client list at the end | One address per configured NAS. Look for two distinct addresses in a two-NAS setup. |
 
-~~~sh
-sh river-nut.sh persist
-sh river-nut.sh status
-~~~
+## 6. Keep monitoring during standby
 
-Expect primary active, standby enabled but inactive, and both clients listed. To withdraw standby integration use **disarm**. For removal, move or disable clients first and run **sh river-nut.sh uninstall --on-ac**. This deletes the project units and its two dedicated directories. It does not restore previous services or edit DSM client settings. No in-place upgrades. See operations before updating.
+DSM can now read the UPS during normal operation. **Standby monitoring is still disabled.**
 
-## Development
+Follow the [standby test](docs/operations.md#standby-test). Check a normal reboot first, then use `arm` for one boot. Use `persist` only after standby, recovery and all client logins have been verified. RC1 checks only the local login automatically, so verify the secondary yourself.
 
-Run **python3 tests/check.py** on a development machine. The checks cover embedded shell syntax, address validation, template invariants and optional systemd verification. Report model, DSM build, service states and redacted logs. Exclude credentials, serials and private addresses. No affiliation with Synology or EcoFlow.
+## Try it and tell me how it went
+
+If you have a spare test NAS, I'd love to hear what worked, where you got stuck or which steps could be clearer. Open a GitHub issue with your NAS model and DSM version. Please [remove sensitive details](docs/operations.md#updates-and-feedback) before sharing any logs.
+
+[Operations guide](docs/operations.md) · [MIT license](LICENSE) · Independent community project with no affiliation to Synology or EcoFlow.
